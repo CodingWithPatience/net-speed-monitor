@@ -1,0 +1,32 @@
+[package]
+name = "net-speed-monitor"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight Windows 11 network speed monitor with a native GDI overlay"
+repository = "https://github.com/CodingWithPatience/net-speed-monitor"
+
+[dependencies]
+windows-sys = { version = "0.60", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
