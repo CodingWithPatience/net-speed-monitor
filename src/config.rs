@@ -5,9 +5,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 pub const CONFIG_FILE_NAME: &str = "config.json";
 pub const APP_DIR_NAME: &str = "NetSpeedMonitor";
+pub const DEFAULT_SAMPLE_INTERVAL_MS: u32 = 1000;
+pub const SAMPLE_INTERVAL_OPTIONS_MS: [u32; 4] = [500, 1000, 2000, 5000];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -16,6 +18,10 @@ pub struct Config {
     pub interface: InterfaceSelection,
     pub bar: BarConfig,
     pub startup: bool,
+    pub sample_interval_ms: u32,
+    pub unit: RateUnit,
+    pub theme: ThemeChoice,
+    pub fullscreen_hide: bool,
 }
 
 impl Default for Config {
@@ -25,6 +31,57 @@ impl Default for Config {
             interface: InterfaceSelection::Auto,
             bar: BarConfig::default(),
             startup: false,
+            sample_interval_ms: DEFAULT_SAMPLE_INTERVAL_MS,
+            unit: RateUnit::default(),
+            theme: ThemeChoice::default(),
+            fullscreen_hide: false,
+        }
+    }
+}
+
+impl Config {
+    /// Repair settings that are valid JSON but outside the supported options.
+    /// Missing fields are already handled by `#[serde(default)]`.
+    pub fn normalize(&mut self) {
+        self.version = CONFIG_VERSION;
+        if !SAMPLE_INTERVAL_OPTIONS_MS.contains(&self.sample_interval_ms) {
+            self.sample_interval_ms = DEFAULT_SAMPLE_INTERVAL_MS;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RateUnit {
+    #[default]
+    BytesPerSecond,
+    BitsPerSecond,
+}
+
+impl RateUnit {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BytesPerSecond => "字节/秒（KB/s、MB/s）",
+            Self::BitsPerSecond => "比特/秒（Kbps、Mbps）",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "深色",
+            Self::Light => "浅色",
+            Self::System => "跟随系统",
         }
     }
 }
@@ -102,7 +159,7 @@ pub fn load(path: &Path) -> Config {
 
     match serde_json::from_slice::<Config>(&bytes) {
         Ok(mut config) => {
-            config.version = CONFIG_VERSION;
+            config.normalize();
             config
         }
         Err(_) => {
@@ -165,6 +222,10 @@ mod tests {
         assert!(config.bar.auto_hide);
         assert!(config.bar.placement.is_none());
         assert!(!config.startup);
+        assert_eq!(config.sample_interval_ms, DEFAULT_SAMPLE_INTERVAL_MS);
+        assert_eq!(config.unit, RateUnit::BytesPerSecond);
+        assert_eq!(config.theme, ThemeChoice::Dark);
+        assert!(!config.fullscreen_hide);
     }
 
     #[test]
@@ -185,6 +246,10 @@ mod tests {
                 }),
             },
             startup: true,
+            sample_interval_ms: 2000,
+            unit: RateUnit::BitsPerSecond,
+            theme: ThemeChoice::System,
+            fullscreen_hide: true,
         };
         save(&path, &config).unwrap();
         assert_eq!(load(&path), config);
@@ -201,6 +266,51 @@ mod tests {
         assert!(config.bar.placement.is_none());
         assert_eq!(config.interface, InterfaceSelection::Auto);
         assert!(!config.startup);
+        assert_eq!(config.sample_interval_ms, DEFAULT_SAMPLE_INTERVAL_MS);
+        assert_eq!(config.unit, RateUnit::BytesPerSecond);
+        assert_eq!(config.theme, ThemeChoice::Dark);
+        assert!(!config.fullscreen_hide);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn unsupported_interval_is_repaired_but_other_fields_survive() {
+        let path = temp_path("weird-interval.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"version":1,"sample_interval_ms":123,"theme":"light","unit":"bits_per_second","fullscreen_hide":true}"#,
+        )
+        .unwrap();
+        let config = load(&path);
+        assert_eq!(config.version, CONFIG_VERSION);
+        assert_eq!(config.sample_interval_ms, DEFAULT_SAMPLE_INTERVAL_MS);
+        assert_eq!(config.theme, ThemeChoice::Light);
+        assert_eq!(config.unit, RateUnit::BitsPerSecond);
+        assert!(config.fullscreen_hide);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_version_one_settings_keep_values_and_default_new_p1_fields() {
+        let path = temp_path("legacy-v1.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"version":1,"interface":{"mode":"manual","guid":"abc"},"bar":{"auto_hide":false},"startup":false}"#,
+        )
+        .unwrap();
+        let config = load(&path);
+        assert_eq!(config.version, CONFIG_VERSION);
+        assert_eq!(
+            config.interface,
+            InterfaceSelection::Manual { guid: "abc".into() }
+        );
+        assert!(!config.bar.auto_hide);
+        assert_eq!(config.sample_interval_ms, DEFAULT_SAMPLE_INTERVAL_MS);
+        assert_eq!(config.unit, RateUnit::BytesPerSecond);
+        assert_eq!(config.theme, ThemeChoice::Dark);
+        assert!(!config.fullscreen_hide);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -4,9 +4,11 @@ mod app;
 mod autostart;
 mod config;
 mod events;
+mod history;
 mod net;
 mod platform;
 mod render;
+mod traffic;
 mod tray;
 
 use app::{App, create_bar_window, register_window_classes};

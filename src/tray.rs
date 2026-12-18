@@ -2,7 +2,7 @@
 //! The tray window is a hidden top-level window (not a message-only window) so
 //! it receives the `TaskbarCreated` broadcast after an Explorer restart.
 
-use crate::config::InterfaceSelection;
+use crate::config::{InterfaceSelection, RateUnit, SAMPLE_INTERVAL_OPTIONS_MS, ThemeChoice};
 use crate::events::{UserEvent, push};
 use crate::platform::wide;
 use std::sync::OnceLock;
@@ -337,6 +337,10 @@ pub struct MenuState<'a> {
     pub bar_visible: bool,
     pub auto_hide: bool,
     pub startup: bool,
+    pub fullscreen_hide: bool,
+    pub sample_interval_ms: u32,
+    pub unit: RateUnit,
+    pub theme: ThemeChoice,
     pub selection: &'a InterfaceSelection,
     pub interfaces: &'a [MenuInterface],
 }
@@ -347,6 +351,10 @@ pub enum MenuAction {
     ShowHideBar,
     ToggleAutoHide,
     ToggleStartup,
+    ToggleFullscreenHide,
+    SetSampleInterval(u32),
+    SetUnit(RateUnit),
+    SetTheme(ThemeChoice),
     Exit,
     SelectAuto,
     SelectManual(String),
@@ -358,6 +366,13 @@ const ID_SHOW_BAR: u32 = 102;
 const ID_AUTO_HIDE: u32 = 103;
 const ID_STARTUP: u32 = 104;
 const ID_EXIT: u32 = 105;
+const ID_FULLSCREEN_HIDE: u32 = 106;
+const ID_INTERVAL_BASE: u32 = 110;
+const ID_UNIT_BYTES: u32 = 120;
+const ID_UNIT_BITS: u32 = 121;
+const ID_THEME_DARK: u32 = 130;
+const ID_THEME_LIGHT: u32 = 131;
+const ID_THEME_SYSTEM: u32 = 132;
 const ID_AUTO_INTERFACE: u32 = 200;
 const ID_INTERFACE_BASE: u32 = 1000;
 
@@ -374,6 +389,22 @@ fn append_string_menu(
     let label = wide(&escape_menu_label(label));
     unsafe {
         AppendMenuW(menu, flags, id, label.as_ptr());
+    }
+}
+
+fn checked_flag(checked: bool) -> u32 {
+    if checked {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    }
+}
+
+fn interval_label(ms: u32) -> String {
+    if ms.is_multiple_of(1000) {
+        format!("{} 秒", ms / 1000)
+    } else {
+        format!("{:.1} 秒", ms as f64 / 1000.0)
     }
 }
 
@@ -433,33 +464,69 @@ pub fn show_context_menu(
         );
         append_string_menu(menu, MF_SEPARATOR, 0, "");
         append_string_menu(menu, MF_POPUP, submenu as usize, "选择网卡");
+
+        let interval_menu = CreatePopupMenu();
+        for (index, ms) in SAMPLE_INTERVAL_OPTIONS_MS.iter().copied().enumerate() {
+            append_string_menu(
+                interval_menu,
+                checked_flag(state.sample_interval_ms == ms),
+                ID_INTERVAL_BASE as usize + index,
+                &interval_label(ms),
+            );
+        }
+        append_string_menu(menu, MF_POPUP, interval_menu as usize, "刷新间隔");
+
+        let unit_menu = CreatePopupMenu();
+        append_string_menu(
+            unit_menu,
+            checked_flag(state.unit == RateUnit::BytesPerSecond),
+            ID_UNIT_BYTES as usize,
+            RateUnit::BytesPerSecond.label(),
+        );
+        append_string_menu(
+            unit_menu,
+            checked_flag(state.unit == RateUnit::BitsPerSecond),
+            ID_UNIT_BITS as usize,
+            RateUnit::BitsPerSecond.label(),
+        );
+        append_string_menu(menu, MF_POPUP, unit_menu as usize, "速率单位");
+
+        let theme_menu = CreatePopupMenu();
+        for (choice, id) in [
+            (ThemeChoice::Dark, ID_THEME_DARK),
+            (ThemeChoice::Light, ID_THEME_LIGHT),
+            (ThemeChoice::System, ID_THEME_SYSTEM),
+        ] {
+            append_string_menu(
+                theme_menu,
+                checked_flag(state.theme == choice),
+                id as usize,
+                choice.label(),
+            );
+        }
+        append_string_menu(menu, MF_POPUP, theme_menu as usize, "主题");
+
         append_string_menu(
             menu,
-            if state.bar_visible {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            },
+            checked_flag(state.bar_visible),
             ID_SHOW_BAR as usize,
             "显示悬浮条",
         );
         append_string_menu(
             menu,
-            if state.auto_hide {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            },
+            checked_flag(state.auto_hide),
             ID_AUTO_HIDE as usize,
             "贴边自动收起",
         );
         append_string_menu(
             menu,
-            if state.startup {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            },
+            checked_flag(state.fullscreen_hide),
+            ID_FULLSCREEN_HIDE as usize,
+            "全屏时自动隐藏",
+        );
+        append_string_menu(
+            menu,
+            checked_flag(state.startup),
             ID_STARTUP as usize,
             "开机启动",
         );
@@ -486,8 +553,21 @@ fn decode_menu_command(command: i32, interfaces: &[MenuInterface]) -> MenuAction
         ID_SHOW_BAR => MenuAction::ShowHideBar,
         ID_AUTO_HIDE => MenuAction::ToggleAutoHide,
         ID_STARTUP => MenuAction::ToggleStartup,
+        ID_FULLSCREEN_HIDE => MenuAction::ToggleFullscreenHide,
         ID_EXIT => MenuAction::Exit,
         ID_AUTO_INTERFACE => MenuAction::SelectAuto,
+        ID_UNIT_BYTES => MenuAction::SetUnit(RateUnit::BytesPerSecond),
+        ID_UNIT_BITS => MenuAction::SetUnit(RateUnit::BitsPerSecond),
+        ID_THEME_DARK => MenuAction::SetTheme(ThemeChoice::Dark),
+        ID_THEME_LIGHT => MenuAction::SetTheme(ThemeChoice::Light),
+        ID_THEME_SYSTEM => MenuAction::SetTheme(ThemeChoice::System),
+        id if (ID_INTERVAL_BASE..ID_INTERVAL_BASE + SAMPLE_INTERVAL_OPTIONS_MS.len() as u32)
+            .contains(&id) =>
+        {
+            MenuAction::SetSampleInterval(
+                SAMPLE_INTERVAL_OPTIONS_MS[(id - ID_INTERVAL_BASE) as usize],
+            )
+        }
         id if id >= ID_INTERFACE_BASE => interfaces
             .get((id - ID_INTERFACE_BASE) as usize)
             .map(|interface| MenuAction::SelectManual(interface.guid.clone()))
@@ -557,6 +637,28 @@ mod tests {
             decode_menu_command((ID_INTERFACE_BASE + 20) as i32, &interfaces),
             MenuAction::None
         );
+        assert_eq!(
+            decode_menu_command(ID_INTERVAL_BASE as i32, &interfaces),
+            MenuAction::SetSampleInterval(500)
+        );
+        assert_eq!(
+            decode_menu_command((ID_INTERVAL_BASE + 3) as i32, &interfaces),
+            MenuAction::SetSampleInterval(5000)
+        );
+        assert_eq!(
+            decode_menu_command(ID_UNIT_BITS as i32, &interfaces),
+            MenuAction::SetUnit(RateUnit::BitsPerSecond)
+        );
+        assert_eq!(
+            decode_menu_command(ID_THEME_SYSTEM as i32, &interfaces),
+            MenuAction::SetTheme(ThemeChoice::System)
+        );
+        assert_eq!(
+            decode_menu_command(ID_FULLSCREEN_HIDE as i32, &interfaces),
+            MenuAction::ToggleFullscreenHide
+        );
+        assert_eq!(interval_label(500), "0.5 秒");
+        assert_eq!(interval_label(1000), "1 秒");
     }
 
     #[test]

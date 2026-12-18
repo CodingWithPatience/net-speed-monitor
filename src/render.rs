@@ -2,21 +2,25 @@
 //! All painting goes through a memory DC double buffer; shapes are opaque and
 //! Windows 11 DWM supplies the rounded window corners.
 
+use crate::config::RateUnit;
+use crate::history::{HISTORY_WINDOW, RateHistory, RatePoint};
+use crate::net::{format_rate, rate_axis};
 use crate::platform::{IRect, client_rect, wide};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, FrameRect, GetDC, GetStockObject, HDC,
-    HFONT, HGDIOBJ, NULL_PEN, Polygon, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    HFONT, HGDIOBJ, NULL_PEN, PS_SOLID, Polygon, Polyline, ReleaseDC, SRCCOPY, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 
 pub const BAR_W_DP: i32 = 190;
 pub const BAR_H_DP: i32 = 26;
 pub const PEEK_W_DP: i32 = 16;
 pub const DETAIL_W_DP: i32 = 292;
-pub const DETAIL_H_DP: i32 = 172;
+pub const DETAIL_H_DP: i32 = 284;
 pub const WINDOW_MARGIN_DP: i32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,25 +49,75 @@ pub struct RenderModel<'a> {
     pub down_text: &'a str,
     pub adapter_label: &'a str,
     pub hover_button: Option<CardButton>,
+    pub dark: bool,
+    pub unit: RateUnit,
+    pub history: &'a RateHistory,
+    pub history_end: Duration,
+    pub today_up_text: &'a str,
+    pub today_down_text: &'a str,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const BG: COLORREF = rgb(23, 27, 34);
-const BG_HOVER: COLORREF = rgb(31, 38, 48);
-const BG_DRAG: COLORREF = rgb(37, 46, 59);
-const BORDER: COLORREF = rgb(53, 64, 80);
-const BORDER_HOVER: COLORREF = rgb(80, 98, 122);
-const TEXT: COLORREF = rgb(232, 238, 246);
-const MUTED: COLORREF = rgb(143, 157, 176);
-const FAINT: COLORREF = rgb(93, 107, 125);
-const UP: COLORREF = rgb(255, 181, 84);
-const DOWN: COLORREF = rgb(111, 214, 255);
-const BUTTON_BG: COLORREF = rgb(36, 44, 57);
-const BUTTON_HOVER: COLORREF = rgb(55, 69, 88);
-const DIVIDER: COLORREF = rgb(44, 54, 69);
+struct Palette {
+    bg: COLORREF,
+    bg_hover: COLORREF,
+    bg_drag: COLORREF,
+    border: COLORREF,
+    border_hover: COLORREF,
+    text: COLORREF,
+    muted: COLORREF,
+    faint: COLORREF,
+    up: COLORREF,
+    down: COLORREF,
+    button_bg: COLORREF,
+    button_hover: COLORREF,
+    divider: COLORREF,
+    chart_bg: COLORREF,
+    chart_grid: COLORREF,
+}
+
+const DARK: Palette = Palette {
+    bg: rgb(23, 27, 34),
+    bg_hover: rgb(31, 38, 48),
+    bg_drag: rgb(37, 46, 59),
+    border: rgb(53, 64, 80),
+    border_hover: rgb(80, 98, 122),
+    text: rgb(232, 238, 246),
+    muted: rgb(143, 157, 176),
+    faint: rgb(93, 107, 125),
+    up: rgb(255, 181, 84),
+    down: rgb(111, 214, 255),
+    button_bg: rgb(36, 44, 57),
+    button_hover: rgb(55, 69, 88),
+    divider: rgb(44, 54, 69),
+    chart_bg: rgb(17, 21, 28),
+    chart_grid: rgb(42, 52, 67),
+};
+
+const LIGHT: Palette = Palette {
+    bg: rgb(245, 248, 252),
+    bg_hover: rgb(233, 240, 248),
+    bg_drag: rgb(220, 231, 243),
+    border: rgb(193, 205, 219),
+    border_hover: rgb(117, 143, 171),
+    text: rgb(26, 36, 49),
+    muted: rgb(77, 94, 113),
+    faint: rgb(131, 147, 165),
+    up: rgb(190, 99, 0),
+    down: rgb(0, 108, 153),
+    button_bg: rgb(231, 238, 246),
+    button_hover: rgb(210, 224, 239),
+    divider: rgb(204, 215, 228),
+    chart_bg: rgb(235, 241, 247),
+    chart_grid: rgb(208, 219, 231),
+};
+
+fn palette(dark: bool) -> &'static Palette {
+    if dark { &DARK } else { &LIGHT }
+}
 
 pub fn px(dp: i32, dpi: u32) -> i32 {
     ((dp as f32) * (dpi as f32) / 96.0).round() as i32
@@ -185,12 +239,13 @@ fn draw_text(hdc: HDC, text: &str, rect: IRect, color: COLORREF, font: HFONT, fl
 }
 
 fn background(model: &RenderModel<'_>) -> COLORREF {
+    let p = palette(model.dark);
     if model.dragging {
-        BG_DRAG
+        p.bg_drag
     } else if model.hovered {
-        BG_HOVER
+        p.bg_hover
     } else {
-        BG
+        p.bg
     }
 }
 
@@ -285,15 +340,16 @@ fn draw_compact(
     fonts: &Fonts,
     model: &RenderModel<'_>,
 ) {
+    let p = palette(model.dark);
     let bg = background(model);
     fill_rect(hdc, IRect::new(0, 0, width, height), bg);
     frame_rect(
         hdc,
         IRect::new(0, 0, width, height),
         if model.hovered || model.dragging {
-            BORDER_HOVER
+            p.border_hover
         } else {
-            BORDER
+            p.border
         },
     );
 
@@ -307,7 +363,7 @@ fn draw_compact(
         for row in 0..3 {
             let x = grip_x + col * (dot + gap);
             let y = grip_top + row * (dot + gap);
-            fill_rect(hdc, IRect::new(x, y, x + dot, y + dot), FAINT);
+            fill_rect(hdc, IRect::new(x, y, x + dot, y + dot), p.faint);
         }
     }
 
@@ -316,7 +372,7 @@ fn draw_compact(
             hdc,
             "已暂停",
             IRect::new(px(12, dpi), 0, width - px(8, dpi), height),
-            MUTED,
+            p.muted,
             fonts.bar_cn,
             DT_SINGLELINE | DT_VCENTER | DT_CENTER,
         );
@@ -326,39 +382,45 @@ fn draw_compact(
     let top = 0;
     let bottom = height;
 
-    // Up: arrow cell then a fixed, right-aligned value cell.
-    let up_arrow = IRect::new(px(16, dpi), top, px(28, dpi), bottom);
-    let up_value = IRect::new(px(29, dpi), top, px(94, dpi), bottom);
-    draw_arrow(hdc, up_arrow, UP, true, dpi);
-    draw_text(
-        hdc,
-        model.up_text,
-        up_value,
-        TEXT,
-        fonts.bar_value,
-        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS,
-    );
-
-    // Down: same layout, with a slightly larger gap between the two groups.
-    let down_arrow = IRect::new(px(103, dpi), top, px(115, dpi), bottom);
-    let down_value = IRect::new(px(116, dpi), top, px(181, dpi), bottom);
-    draw_arrow(hdc, down_arrow, DOWN, false, dpi);
+    // Download first (left): it is the rate people watch most often. Each group
+    // is an arrow cell followed by a fixed, right-aligned value cell.
+    let down_arrow = IRect::new(px(16, dpi), top, px(28, dpi), bottom);
+    let down_value = IRect::new(px(29, dpi), top, px(94, dpi), bottom);
+    draw_arrow(hdc, down_arrow, p.down, false, dpi);
     draw_text(
         hdc,
         model.down_text,
         down_value,
-        TEXT,
+        p.text,
+        fonts.bar_value,
+        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS,
+    );
+
+    // Upload second (right), with the same layout.
+    let up_arrow = IRect::new(px(103, dpi), top, px(115, dpi), bottom);
+    let up_value = IRect::new(px(116, dpi), top, px(181, dpi), bottom);
+    draw_arrow(hdc, up_arrow, p.up, true, dpi);
+    draw_text(
+        hdc,
+        model.up_text,
+        up_value,
+        p.text,
         fonts.bar_value,
         DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS,
     );
 }
 
 fn draw_peek_tab(hdc: HDC, width: i32, height: i32, dpi: u32, model: &RenderModel<'_>) {
+    let p = palette(model.dark);
     fill_rect(hdc, IRect::new(0, 0, width, height), background(model));
     frame_rect(
         hdc,
         IRect::new(0, 0, width, height),
-        if model.hovered { BORDER_HOVER } else { BORDER },
+        if model.hovered {
+            p.border_hover
+        } else {
+            p.border
+        },
     );
 
     let tab_w = px(PEEK_W_DP, dpi);
@@ -370,7 +432,7 @@ fn draw_peek_tab(hdc: HDC, width: i32, height: i32, dpi: u32, model: &RenderMode
     let radius = px(2, dpi).max(2);
     let spacing = px(5, dpi).max(3);
 
-    for (dy, color) in [(-spacing, UP), (spacing, DOWN)] {
+    for (dy, color) in [(-spacing, p.up), (spacing, p.down)] {
         let cy = height / 2 + dy;
         let brush = unsafe { CreateSolidBrush(color) };
         if !brush.is_null() {
@@ -411,17 +473,205 @@ pub fn detail_button_at(x: i32, y: i32, dpi: u32) -> Option<CardButton> {
         .find(|button| button_rect(*button, dpi).contains(x, y))
 }
 
-fn draw_button(hdc: HDC, rect: IRect, text: &str, font: HFONT, hovered: bool) {
-    fill_rect(hdc, rect, if hovered { BUTTON_HOVER } else { BUTTON_BG });
-    frame_rect(hdc, rect, if hovered { BORDER_HOVER } else { DIVIDER });
+fn draw_button(hdc: HDC, rect: IRect, text: &str, font: HFONT, hovered: bool, palette: &Palette) {
+    fill_rect(
+        hdc,
+        rect,
+        if hovered {
+            palette.button_hover
+        } else {
+            palette.button_bg
+        },
+    );
+    frame_rect(
+        hdc,
+        rect,
+        if hovered {
+            palette.border_hover
+        } else {
+            palette.divider
+        },
+    );
     draw_text(
         hdc,
         text,
         rect,
-        TEXT,
+        palette.text,
         font,
         DT_SINGLELINE | DT_VCENTER | DT_CENTER,
     );
+}
+
+fn chart_points(model: &RenderModel<'_>) -> Vec<RatePoint> {
+    let end = model.history_end;
+    model
+        .history
+        .points()
+        .iter()
+        .filter(|point| end >= point.at && end - point.at <= HISTORY_WINDOW)
+        .copied()
+        .collect()
+}
+
+fn chart_peak(model: &RenderModel<'_>) -> f64 {
+    chart_points(model)
+        .into_iter()
+        .map(|point| point.rates.up.max(point.rates.down))
+        .fold(0.0, f64::max)
+}
+
+const X_AXIS_LABELS: [&str; 5] = ["60", "45", "30", "15", "0"];
+/// Numeric-only Y labels are at most four digits ("2000"), so reserve only a
+/// compact left column instead of the old unit-bearing label width.
+const Y_AXIS_LABEL_AREA_DP: i32 = 34;
+
+fn draw_chart(
+    hdc: HDC,
+    rect: IRect,
+    dpi: u32,
+    palette: &Palette,
+    fonts: &Fonts,
+    model: &RenderModel<'_>,
+) {
+    fill_rect(hdc, rect, palette.chart_bg);
+    frame_rect(hdc, rect, palette.chart_grid);
+
+    // Leave room for two Y labels on the left and five X labels below the plot.
+    let plot = IRect::new(
+        rect.left + px(Y_AXIS_LABEL_AREA_DP, dpi),
+        rect.top + px(9, dpi),
+        rect.right - px(6, dpi),
+        rect.bottom - px(18, dpi),
+    );
+    if plot.width() < 16 || plot.height() < 12 {
+        return;
+    }
+    let middle_y = plot.top + plot.height() / 2;
+    for y in [plot.top, middle_y, plot.bottom] {
+        fill_rect(
+            hdc,
+            IRect::new(plot.left, y, plot.right, y + 1),
+            palette.chart_grid,
+        );
+    }
+    fill_rect(
+        hdc,
+        IRect::new(plot.left, plot.top, plot.left + 1, plot.bottom + 1),
+        palette.chart_grid,
+    );
+
+    // Fixed X axis: 60, 45, 30, 15 and 0 seconds ago, in four equal parts.
+    for (index, label) in X_AXIS_LABELS.iter().enumerate() {
+        let x = plot.left + plot.width() * index as i32 / 4;
+        fill_rect(
+            hdc,
+            IRect::new(x, plot.bottom, x + 1, plot.bottom + px(3, dpi) + 1),
+            palette.chart_grid,
+        );
+        let half = px(18, dpi).max(8);
+        draw_text(
+            hdc,
+            label,
+            IRect::new(
+                x - half,
+                plot.bottom + px(3, dpi),
+                x + half,
+                rect.bottom - px(1, dpi),
+            ),
+            palette.muted,
+            fonts.hint,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+        );
+    }
+
+    // Y axis: two equal parts; top is the window peak, lower grid line is half
+    // of that peak, and the baseline is zero. Labels follow the current peak.
+    let peak = chart_peak(model);
+    let axis = rate_axis(peak, model.unit);
+    let label_left = rect.left + px(2, dpi);
+    let label_right = plot.left - px(3, dpi);
+    let label_half = px(8, dpi).max(4);
+    for (label, y) in [(&axis.top, plot.top), (&axis.middle, middle_y)] {
+        draw_text(
+            hdc,
+            label,
+            IRect::new(label_left, y - label_half, label_right, y + label_half),
+            palette.muted,
+            fonts.hint,
+            DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+        );
+    }
+    draw_text(
+        hdc,
+        "0",
+        IRect::new(
+            label_left,
+            plot.bottom - label_half,
+            label_right,
+            plot.bottom + label_half,
+        ),
+        palette.muted,
+        fonts.hint,
+        DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+    );
+
+    let points = chart_points(model);
+    if points.len() < 2 {
+        draw_text(
+            hdc,
+            "正在收集数据…",
+            plot,
+            palette.muted,
+            fonts.hint,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+        );
+        return;
+    }
+    if peak <= 0.0 {
+        draw_text(
+            hdc,
+            "近 60 秒暂无流量",
+            plot,
+            palette.muted,
+            fonts.hint,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+        );
+        return;
+    }
+
+    let span = HISTORY_WINDOW.as_secs_f64().max(0.001);
+    let width = (plot.width() - 1).max(1) as f64;
+    let height = (plot.height() - 1).max(1) as f64;
+    for (is_up, color) in [(true, palette.up), (false, palette.down)] {
+        let mut screen_points: Vec<POINT> = Vec::with_capacity(points.len());
+        for point in &points {
+            let age = model
+                .history_end
+                .saturating_sub(point.at)
+                .as_secs_f64()
+                .min(span);
+            let fraction_x = ((span - age) / span).clamp(0.0, 1.0);
+            let value = if is_up {
+                point.rates.up
+            } else {
+                point.rates.down
+            };
+            let fraction_y = (value / peak).clamp(0.0, 1.0);
+            let x = plot.left + (fraction_x * width).round() as i32;
+            let y = plot.bottom - 1 - (fraction_y * height).round() as i32;
+            screen_points.push(POINT { x, y });
+        }
+        let pen = unsafe { CreatePen(PS_SOLID, px(2, dpi).max(1), color) };
+        if pen.is_null() {
+            continue;
+        }
+        unsafe {
+            let old = SelectObject(hdc, pen as HGDIOBJ);
+            Polyline(hdc, screen_points.as_ptr(), screen_points.len() as i32);
+            SelectObject(hdc, old);
+            DeleteObject(pen as HGDIOBJ);
+        }
+    }
 }
 
 fn draw_detail(
@@ -432,31 +682,32 @@ fn draw_detail(
     fonts: &Fonts,
     model: &RenderModel<'_>,
 ) {
-    fill_rect(hdc, IRect::new(0, 0, width, height), BG);
-    frame_rect(hdc, IRect::new(0, 0, width, height), BORDER);
+    let p = palette(model.dark);
+    fill_rect(hdc, IRect::new(0, 0, width, height), p.bg);
+    frame_rect(hdc, IRect::new(0, 0, width, height), p.border);
 
     let pad = IRect::new(px(14, dpi), px(7, dpi), width - px(14, dpi), px(35, dpi));
     draw_text(
         hdc,
         "网络速度",
         pad,
-        TEXT,
+        p.text,
         fonts.title,
         DT_SINGLELINE | DT_VCENTER,
     );
 
     let close = button_rect(CardButton::Close, dpi);
     if model.hover_button == Some(CardButton::Close) {
-        fill_rect(hdc, close, BUTTON_HOVER);
+        fill_rect(hdc, close, p.button_hover);
     }
     draw_text(
         hdc,
         "×",
         close,
         if model.hover_button == Some(CardButton::Close) {
-            TEXT
+            p.text
         } else {
-            MUTED
+            p.muted
         },
         fonts.close,
         DT_SINGLELINE | DT_VCENTER | DT_CENTER,
@@ -469,7 +720,7 @@ fn draw_detail(
     draw_arrow(
         hdc,
         IRect::new(left, px(37, dpi), px(28, dpi), px(66, dpi)),
-        UP,
+        p.up,
         true,
         dpi,
     );
@@ -477,7 +728,7 @@ fn draw_detail(
         hdc,
         "上传",
         IRect::new(px(31, dpi), px(37, dpi), px(72, dpi), px(66, dpi)),
-        MUTED,
+        p.muted,
         fonts.label,
         DT_SINGLELINE | DT_VCENTER,
     );
@@ -485,7 +736,7 @@ fn draw_detail(
         hdc,
         model.up_text,
         IRect::new(px(70, dpi), px(33, dpi), right, px(67, dpi)),
-        TEXT,
+        p.text,
         fonts.big,
         DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS,
     );
@@ -494,7 +745,7 @@ fn draw_detail(
     draw_arrow(
         hdc,
         IRect::new(left, px(67, dpi), px(28, dpi), px(96, dpi)),
-        DOWN,
+        p.down,
         false,
         dpi,
     );
@@ -502,7 +753,7 @@ fn draw_detail(
         hdc,
         "下载",
         IRect::new(px(31, dpi), px(67, dpi), px(72, dpi), px(96, dpi)),
-        MUTED,
+        p.muted,
         fonts.label,
         DT_SINGLELINE | DT_VCENTER,
     );
@@ -510,7 +761,7 @@ fn draw_detail(
         hdc,
         model.down_text,
         IRect::new(px(70, dpi), px(63, dpi), right, px(97, dpi)),
-        TEXT,
+        p.text,
         fonts.big,
         DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS,
     );
@@ -523,15 +774,58 @@ fn draw_detail(
             right,
             px(104, dpi).max(px(103, dpi) + 1),
         ),
-        DIVIDER,
+        p.divider,
+    );
+
+    let peak = chart_peak(model);
+    let peak_text = if peak > 0.0 {
+        format!("峰值 {}", format_rate(peak, model.unit))
+    } else {
+        String::new()
+    };
+    draw_text(
+        hdc,
+        "近 60 秒速率",
+        IRect::new(left, px(108, dpi), right, px(124, dpi)),
+        p.muted,
+        fonts.hint,
+        DT_SINGLELINE | DT_VCENTER,
+    );
+    draw_text(
+        hdc,
+        &peak_text,
+        IRect::new(left, px(108, dpi), right, px(124, dpi)),
+        p.muted,
+        fonts.hint,
+        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS,
+    );
+    draw_chart(
+        hdc,
+        IRect::new(left, px(126, dpi), right, px(204, dpi)),
+        dpi,
+        p,
+        fonts,
+        model,
     );
 
     let adapter = format!("网卡  {}", model.adapter_label);
     draw_text(
         hdc,
         &adapter,
-        IRect::new(left, px(108, dpi), right, px(126, dpi)),
-        MUTED,
+        IRect::new(left, px(210, dpi), right, px(226, dpi)),
+        p.muted,
+        fonts.text,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    let today = format!(
+        "今日流量  上 {}  下 {}",
+        model.today_up_text, model.today_down_text
+    );
+    draw_text(
+        hdc,
+        &today,
+        IRect::new(left, px(227, dpi), right, px(244, dpi)),
+        p.muted,
         fonts.text,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     );
@@ -543,6 +837,7 @@ fn draw_detail(
         if model.paused { "继续" } else { "暂停" },
         fonts.button,
         model.hover_button == Some(CardButton::Pause),
+        p,
     );
 
     let menu = button_rect(CardButton::Menu, dpi);
@@ -552,13 +847,19 @@ fn draw_detail(
         "菜单",
         fonts.button,
         model.hover_button == Some(CardButton::Menu),
+        p,
     );
 
     draw_text(
         hdc,
         "Esc 或点击外部收起",
-        IRect::new(px(148, dpi), px(134, dpi), right, px(160, dpi)),
-        MUTED,
+        IRect::new(
+            px(148, dpi),
+            height - px(38, dpi),
+            right,
+            height - px(12, dpi),
+        ),
+        p.muted,
         fonts.hint,
         DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
     );
@@ -647,5 +948,10 @@ mod tests {
                 Some(CardButton::Menu)
             );
         }
+    }
+
+    #[test]
+    fn chart_x_axis_has_five_fixed_ticks() {
+        assert_eq!(X_AXIS_LABELS, ["60", "45", "30", "15", "0"]);
     }
 }

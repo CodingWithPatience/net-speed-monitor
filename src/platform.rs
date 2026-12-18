@@ -1,6 +1,6 @@
 //! Small Win32 helpers shared by the app, tray and renderer.
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, SYSTEMTIME};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
@@ -9,12 +9,19 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
+use windows_sys::Win32::UI::Shell::{
+    QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDC_ARROW, LoadCursorW, MB_ICONERROR, MB_OK, MB_TOPMOST, MONITORINFOF_PRIMARY, MessageBoxW,
+    GetForegroundWindow, IDC_ARROW, LoadCursorW, MB_ICONERROR, MB_OK, MB_TOPMOST,
+    MONITORINFOF_PRIMARY, MessageBoxW,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -210,9 +217,9 @@ pub fn request_mouse_leave(hwnd: HWND) {
     }
 }
 
-pub fn apply_window_chrome(hwnd: HWND) {
+pub fn apply_window_chrome(hwnd: HWND, dark_mode: bool) {
     let preference = DWMWCP_ROUND;
-    let dark = 1i32;
+    let dark = i32::from(dark_mode);
     let preference_ptr: *const i32 = &preference;
     let dark_ptr: *const i32 = &dark;
     unsafe {
@@ -229,6 +236,61 @@ pub fn apply_window_chrome(hwnd: HWND) {
             std::mem::size_of::<i32>() as u32,
         );
     }
+}
+
+/// `AppsUseLightTheme` is a DWORD under the current user's Personalize key.
+/// Missing or unreadable values fall back to the dark look.
+pub fn system_prefers_light_theme() -> bool {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let mut kind = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            &mut kind,
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    status == 0 && data != 0
+}
+
+/// Local calendar day encoded as YYYYMMDD. Used to reset daily totals at
+/// midnight in the user's own time zone.
+pub fn local_day_key() -> u32 {
+    let mut time = SYSTEMTIME::default();
+    unsafe {
+        GetLocalTime(&mut time);
+    }
+    time.wYear as u32 * 10_000 + time.wMonth as u32 * 100 + time.wDay as u32
+}
+
+/// Detect a foreground full-screen app using the shell's notification state
+/// and additionally require that its window covers the whole monitor. This
+/// avoids hiding the bar for merely busy or maximized desktop windows.
+pub fn fullscreen_app_active() -> bool {
+    let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    if hr < 0 || (state != QUNS_BUSY && state != QUNS_RUNNING_D3D_FULL_SCREEN) {
+        return false;
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return false;
+    }
+    let Some(monitor) = monitor_for_window(foreground) else {
+        return false;
+    };
+    let rect = window_rect(foreground);
+    rect.left <= monitor.bounds.left
+        && rect.top <= monitor.bounds.top
+        && rect.right >= monitor.bounds.right
+        && rect.bottom >= monitor.bounds.bottom
 }
 
 pub fn arrow_cursor() -> windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR {

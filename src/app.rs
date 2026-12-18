@@ -3,20 +3,26 @@
 //! window procedure has only queued plain events.
 
 use crate::autostart;
-use crate::config::{Config, Dock, InterfaceSelection, Placement, save as save_config_file};
+use crate::config::{
+    Config, Dock, InterfaceSelection, Placement, RateUnit, SAMPLE_INTERVAL_OPTIONS_MS, ThemeChoice,
+    save as save_config_file,
+};
 use crate::events::{self, UserEvent};
+use crate::history::RateHistory;
 use crate::net::{
-    InterfaceRow, RateCalculator, Rates, format_rate, menu_interfaces, read_interfaces,
-    selection_label,
+    InterfaceRow, RateCalculator, Rates, format_bytes, format_rate, menu_interfaces,
+    read_interfaces, selection_label,
 };
 use crate::platform::{
     self, IRect, MonitorInfo, apply_window_chrome, cursor_in_window, cursor_position,
-    monitor_for_point, monitor_for_window, request_mouse_leave, wide, window_rect,
+    fullscreen_app_active, local_day_key, monitor_for_point, monitor_for_window,
+    request_mouse_leave, system_prefers_light_theme, wide, window_rect,
 };
 use crate::render::{
     BAR_H_DP, BAR_W_DP, CardButton, DETAIL_H_DP, DETAIL_W_DP, Fonts, PEEK_W_DP, RenderKind,
     RenderModel, WINDOW_MARGIN_DP, detail_button_at, detail_button_rect, paint_window, px,
 };
+use crate::traffic::{self, DailyTraffic};
 use crate::tray::{
     MenuAction, MenuInterface, MenuState, TrayIcon, menu_point, register_tray_class,
     show_context_menu,
@@ -35,7 +41,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IsWindow, KillTimer, PostQuitMessage, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_DPICHANGED, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const BAR_CLASS: &str = "NetSpeedMonitor.BarWindow";
@@ -66,7 +73,10 @@ const TIMER_SAMPLE: u32 = 1;
 const TIMER_REVEAL: u32 = 2;
 const TIMER_HIDE: u32 = 3;
 const TIMER_ANIMATION: u32 = 4;
+const TIMER_FULLSCREEN: u32 = 5;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const FULLSCREEN_POLL_MS: u32 = 1000;
+const TRAFFIC_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -174,6 +184,10 @@ unsafe extern "system" fn bar_window_proc(
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
             events::push(UserEvent::DisplayChanged);
+            0
+        }
+        WM_SETTINGCHANGE => {
+            events::push(UserEvent::SettingsChanged);
             0
         }
         WM_DPICHANGED => {
@@ -342,6 +356,14 @@ fn snap_rect(
     (clamped, dock)
 }
 
+fn theme_is_dark(theme: ThemeChoice, system_prefers_light: bool) -> bool {
+    match theme {
+        ThemeChoice::Dark => true,
+        ThemeChoice::Light => false,
+        ThemeChoice::System => !system_prefers_light,
+    }
+}
+
 pub struct App {
     hwnd: HWND,
     tray_hwnd: HWND,
@@ -368,6 +390,13 @@ pub struct App {
     hold_until: Option<Instant>,
     suppress_hover_reveal: bool,
     zone_poll_active: bool,
+    history: RateHistory,
+    daily: DailyTraffic,
+    traffic_path: Option<PathBuf>,
+    last_traffic_save: Instant,
+    traffic_dirty: bool,
+    dark: bool,
+    fullscreen_hidden: bool,
     previous_foreground: HWND,
     exiting: bool,
 }
@@ -380,11 +409,22 @@ impl App {
         mut config: Config,
         config_path: Option<PathBuf>,
     ) -> Self {
+        config.normalize();
         // Keep the Run value pointed at the executable even if the user moved
         // or renamed the portable exe since the setting was enabled.
         if config.startup && autostart::set_enabled(true).is_err() {
             config.startup = false;
         }
+        let traffic_path = config_path
+            .as_ref()
+            .map(|path| path.with_file_name(traffic::TRAFFIC_FILE_NAME));
+        let today = local_day_key();
+        let daily = traffic_path
+            .as_deref()
+            .map(|path| traffic::load(path, today))
+            .unwrap_or_else(|| DailyTraffic::for_day(today));
+        let dark = theme_is_dark(config.theme, system_prefers_light_theme());
+        let sample_interval_ms = config.sample_interval_ms;
         let monitors = platform::enumerate_monitors();
         let monitor = choose_initial_monitor(&config, &monitors);
         let dpi = monitor.dpi.max(96);
@@ -429,17 +469,27 @@ impl App {
             hold_until: None,
             suppress_hover_reveal: false,
             zone_poll_active: false,
+            history: RateHistory::default(),
+            daily,
+            traffic_path,
+            last_traffic_save: Instant::now(),
+            traffic_dirty: false,
+            dark,
+            fullscreen_hidden: false,
             previous_foreground: std::ptr::null_mut(),
             exiting: false,
         };
 
-        apply_window_chrome(hwnd);
+        apply_window_chrome(hwnd, app.dark);
         let placement = app.placement_for_rect(rect, dock, &app.monitor);
         app.config.bar.placement = Some(placement);
         app.config.version = crate::config::CONFIG_VERSION;
         app.set_window_rect(rect, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
         app.sample_now();
-        app.set_timer(TIMER_SAMPLE, 1000);
+        app.set_timer(TIMER_SAMPLE, sample_interval_ms);
+        if app.config.fullscreen_hide {
+            app.set_timer(TIMER_FULLSCREEN, FULLSCREEN_POLL_MS);
+        }
         if app.auto_hide_active() {
             app.hold_until = Some(Instant::now() + Duration::from_millis(STARTUP_HOLD_MS as u64));
             app.set_timer(TIMER_HIDE, STARTUP_HOLD_MS);
@@ -478,6 +528,7 @@ impl App {
             UserEvent::KeyDown(key) => self.on_key_down(key),
             UserEvent::CloseRequested => self.on_close_requested(),
             UserEvent::DisplayChanged => self.on_display_changed(),
+            UserEvent::SettingsChanged => self.on_settings_changed(),
             UserEvent::DpiChanged(dpi) => self.on_dpi_changed(dpi),
             UserEvent::TrayLeftClick | UserEvent::ShowExisting => self.reveal_from_tray(),
             UserEvent::TrayRightClick => self.open_menu(self.tray_hwnd, menu_point(), false),
@@ -685,7 +736,7 @@ impl App {
     }
 
     fn invalidate(&self) {
-        if self.bar_shown {
+        if self.bar_shown && !self.fullscreen_hidden {
             unsafe {
                 InvalidateRect(self.hwnd, std::ptr::null(), 0);
             }
@@ -720,6 +771,7 @@ impl App {
             TIMER_REVEAL => self.on_reveal_timer(),
             TIMER_HIDE => self.on_hide_timer(),
             TIMER_ANIMATION => self.animate_step(),
+            TIMER_FULLSCREEN => self.on_fullscreen_timer(),
             _ => {}
         }
     }
@@ -727,7 +779,13 @@ impl App {
     // ---- Sampling and formatting ----------------------------------------------------
 
     fn sample_now(&mut self) {
+        let today = local_day_key();
         if self.paused {
+            if self.daily.roll_to_day(today) {
+                self.traffic_dirty = true;
+                self.save_traffic_if_due(false, false);
+                self.invalidate();
+            }
             self.update_tooltip();
             return;
         }
@@ -739,6 +797,12 @@ impl App {
                     .calculator
                     .update(&self.rows, &self.config.interface, now);
                 self.rates = result.rates;
+                self.history.push(now, result.rates);
+                let rolled = self.daily.add(today, result.up_bytes, result.down_bytes);
+                if rolled || result.up_bytes > 0 || result.down_bytes > 0 {
+                    self.traffic_dirty = true;
+                }
+                self.save_traffic_if_due(false, false);
                 self.update_tooltip();
                 if self.mode == Mode::Detail || (self.mode == Mode::Compact && !self.collapsed) {
                     self.invalidate();
@@ -750,9 +814,36 @@ impl App {
         }
     }
 
+    fn save_traffic_if_due(&mut self, force: bool, report_error: bool) {
+        if !self.traffic_dirty && !force {
+            return;
+        }
+        if !force && self.last_traffic_save.elapsed() < TRAFFIC_SAVE_INTERVAL {
+            return;
+        }
+        let Some(path) = self.traffic_path.clone() else {
+            self.traffic_dirty = false;
+            return;
+        };
+        match traffic::save(&path, &self.daily) {
+            Ok(()) => {
+                self.traffic_dirty = false;
+                self.last_traffic_save = Instant::now();
+            }
+            Err(error) => {
+                if report_error {
+                    platform::show_error(
+                        "NetSpeedMonitor",
+                        &format!("无法保存今日流量：\n{error}"),
+                    );
+                }
+            }
+        }
+    }
+
     fn update_tooltip(&mut self) {
-        let up = format_rate(self.rates.up);
-        let down = format_rate(self.rates.down);
+        let up = format_rate(self.rates.up, self.config.unit);
+        let down = format_rate(self.rates.down, self.config.unit);
         let text = if self.paused {
             format!("已暂停 · ↑ {up} · ↓ {down}")
         } else {
@@ -766,11 +857,13 @@ impl App {
     }
 
     fn paint(&mut self) {
-        if !self.bar_shown {
+        if !self.bar_shown || self.fullscreen_hidden {
             return;
         }
-        let up = format_rate(self.rates.up);
-        let down = format_rate(self.rates.down);
+        let up = format_rate(self.rates.up, self.config.unit);
+        let down = format_rate(self.rates.down, self.config.unit);
+        let today_up = format_bytes(self.daily.up_bytes);
+        let today_down = format_bytes(self.daily.down_bytes);
         let adapter_label = self.adapter_label();
         let kind = if self.mode == Mode::Detail {
             RenderKind::Detail
@@ -789,6 +882,12 @@ impl App {
             down_text: &down,
             adapter_label: &adapter_label,
             hover_button: self.hover_button,
+            dark: self.dark,
+            unit: self.config.unit,
+            history: &self.history,
+            history_end: self.history.end().unwrap_or_default(),
+            today_up_text: &today_up,
+            today_down_text: &today_down,
         };
         paint_window(self.hwnd, &self.fonts, self.dpi, &model);
     }
@@ -1363,6 +1462,10 @@ impl App {
             bar_visible: self.bar_shown,
             auto_hide: self.config.bar.auto_hide,
             startup: self.config.startup,
+            fullscreen_hide: self.config.fullscreen_hide,
+            sample_interval_ms: self.config.sample_interval_ms,
+            unit: self.config.unit,
+            theme: self.config.theme,
             selection: &self.config.interface,
             interfaces: &interfaces,
         };
@@ -1376,6 +1479,10 @@ impl App {
             MenuAction::ShowHideBar => self.toggle_bar_visibility(),
             MenuAction::ToggleAutoHide => self.toggle_auto_hide(),
             MenuAction::ToggleStartup => self.toggle_startup(),
+            MenuAction::ToggleFullscreenHide => self.toggle_fullscreen_hide(),
+            MenuAction::SetSampleInterval(ms) => self.set_sample_interval(ms),
+            MenuAction::SetUnit(unit) => self.set_unit(unit),
+            MenuAction::SetTheme(theme) => self.set_theme(theme),
             MenuAction::Exit => self.exit(),
             MenuAction::SelectAuto => {
                 if !matches!(self.config.interface, InterfaceSelection::Auto) {
@@ -1399,6 +1506,7 @@ impl App {
 
     fn interface_changed(&mut self) {
         self.calculator.reset_baseline();
+        self.history.clear();
         if self.paused {
             self.update_tooltip();
             self.invalidate();
@@ -1414,6 +1522,7 @@ impl App {
             self.update_tooltip();
         } else {
             self.calculator.reset_baseline();
+            self.history.clear();
             self.sample_now();
         }
         self.invalidate();
@@ -1457,6 +1566,137 @@ impl App {
         }
     }
 
+    fn apply_theme(&mut self) {
+        let dark = theme_is_dark(self.config.theme, system_prefers_light_theme());
+        if dark != self.dark {
+            self.dark = dark;
+            apply_window_chrome(self.hwnd, dark);
+        }
+        self.invalidate();
+    }
+
+    fn on_settings_changed(&mut self) {
+        if self.config.theme == ThemeChoice::System {
+            self.apply_theme();
+        }
+    }
+
+    fn set_theme(&mut self, theme: ThemeChoice) {
+        if self.config.theme == theme {
+            return;
+        }
+        self.config.theme = theme;
+        self.apply_theme();
+        self.save_config(true);
+    }
+
+    fn set_unit(&mut self, unit: RateUnit) {
+        if self.config.unit == unit {
+            return;
+        }
+        self.config.unit = unit;
+        self.update_tooltip();
+        self.invalidate();
+        self.save_config(true);
+    }
+
+    fn set_sample_interval(&mut self, ms: u32) {
+        if self.config.sample_interval_ms == ms || !SAMPLE_INTERVAL_OPTIONS_MS.contains(&ms) {
+            return;
+        }
+        self.config.sample_interval_ms = ms;
+        self.set_timer(TIMER_SAMPLE, ms);
+        self.calculator.reset_baseline();
+        self.history.clear();
+        if self.paused {
+            self.update_tooltip();
+            self.invalidate();
+        } else {
+            self.sample_now();
+        }
+        self.save_config(true);
+    }
+
+    fn toggle_fullscreen_hide(&mut self) {
+        self.config.fullscreen_hide = !self.config.fullscreen_hide;
+        if self.config.fullscreen_hide {
+            self.set_timer(TIMER_FULLSCREEN, FULLSCREEN_POLL_MS);
+            self.on_fullscreen_timer();
+        } else {
+            self.kill_timer(TIMER_FULLSCREEN);
+            if self.fullscreen_hidden {
+                self.restore_after_fullscreen();
+            }
+        }
+        self.save_config(true);
+    }
+
+    fn on_fullscreen_timer(&mut self) {
+        if !self.config.fullscreen_hide {
+            self.kill_timer(TIMER_FULLSCREEN);
+            return;
+        }
+        if self.mode == Mode::Detail
+            || self.drag.is_some()
+            || self.anim.is_some()
+            || !self.bar_shown
+        {
+            return;
+        }
+        let active = fullscreen_app_active();
+        debug_log!(
+            "fullscreen tick active={active} already_hidden={}",
+            self.fullscreen_hidden
+        );
+        if active {
+            if unsafe { GetForegroundWindow() } == self.hwnd {
+                return;
+            }
+            if !self.fullscreen_hidden {
+                self.fullscreen_hidden = true;
+                self.cancel_all_pointer_state();
+                self.anim = None;
+                self.mode = Mode::Compact;
+                self.collapsed = false;
+                self.kill_timer(TIMER_REVEAL);
+                self.kill_timer(TIMER_HIDE);
+                self.kill_timer(TIMER_ANIMATION);
+                self.set_activatable(false);
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+        } else if self.fullscreen_hidden {
+            self.restore_after_fullscreen();
+        }
+    }
+
+    fn restore_after_fullscreen(&mut self) {
+        self.fullscreen_hidden = false;
+        if !self.bar_shown || self.exiting {
+            return;
+        }
+        self.mode = Mode::Compact;
+        self.collapsed = false;
+        self.anim = None;
+        self.cancel_all_pointer_state();
+        self.set_activatable(false);
+        let rect = self.expanded_rect();
+        self.set_window_rect(rect, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        unsafe {
+            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.hovered = cursor_in_window(self.hwnd);
+        if self.hovered {
+            request_mouse_leave(self.hwnd);
+        }
+        if self.auto_hide_active() {
+            self.hold_until = Some(Instant::now() + Duration::from_millis(STARTUP_HOLD_MS as u64));
+            self.set_timer(TIMER_HIDE, STARTUP_HOLD_MS);
+        }
+        self.invalidate();
+    }
+
     fn save_config(&mut self, report_error: bool) {
         self.config.version = crate::config::CONFIG_VERSION;
         if let Some(path) = &self.config_path
@@ -1470,6 +1710,7 @@ impl App {
     fn toggle_bar_visibility(&mut self) {
         if self.bar_shown {
             self.bar_shown = false;
+            self.fullscreen_hidden = false;
             self.cancel_all_pointer_state();
             self.mode = Mode::Compact;
             self.anim = None;
@@ -1506,6 +1747,9 @@ impl App {
     }
 
     fn reveal_from_tray(&mut self) {
+        if self.fullscreen_hidden {
+            return;
+        }
         if !self.bar_shown {
             self.toggle_bar_visibility();
             return;
@@ -1553,8 +1797,10 @@ impl App {
         self.kill_timer(TIMER_REVEAL);
         self.kill_timer(TIMER_HIDE);
         self.kill_timer(TIMER_ANIMATION);
+        self.kill_timer(TIMER_FULLSCREEN);
         self.tray.remove();
         self.save_config(false);
+        self.save_traffic_if_due(true, false);
         unsafe {
             PostQuitMessage(0);
         }
@@ -1781,5 +2027,13 @@ mod tests {
         assert_eq!(dock, Dock::None);
         assert_eq!(snapped.right, 1920);
         assert_eq!(snapped.left, 1730);
+    }
+
+    #[test]
+    fn dark_light_and_system_theme_choices_resolve_as_expected() {
+        assert!(theme_is_dark(ThemeChoice::Dark, true));
+        assert!(!theme_is_dark(ThemeChoice::Light, false));
+        assert!(!theme_is_dark(ThemeChoice::System, true));
+        assert!(theme_is_dark(ThemeChoice::System, false));
     }
 }

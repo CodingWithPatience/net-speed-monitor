@@ -22,6 +22,7 @@ pub enum UserEvent {
     KeyDown(u32),
     CloseRequested,
     DisplayChanged,
+    SettingsChanged,
     DpiChanged(u32),
     TrayLeftClick,
     TrayRightClick,

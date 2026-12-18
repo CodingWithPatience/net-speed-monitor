@@ -3,7 +3,7 @@
 //! Win32 access is limited to [`read_interfaces`]. Filtering, counter-delta
 //! handling, selection labels and formatting are pure and unit-tested.
 
-use crate::config::InterfaceSelection;
+use crate::config::{InterfaceSelection, RateUnit};
 use std::collections::HashMap;
 use std::time::Duration;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -73,6 +73,10 @@ pub struct Rates {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RateResult {
     pub rates: Rates,
+    /// Bytes received during this valid measurement interval.
+    pub down_bytes: u64,
+    /// Bytes sent during this valid measurement interval.
+    pub up_bytes: u64,
     pub auto_interface_count: usize,
     pub manual_interface_found: bool,
 }
@@ -171,6 +175,8 @@ impl RateCalculator {
 
         RateResult {
             rates,
+            down_bytes: in_delta.min(u64::MAX as u128) as u64,
+            up_bytes: out_delta.min(u64::MAX as u128) as u64,
             auto_interface_count,
             manual_interface_found,
         }
@@ -202,45 +208,154 @@ pub fn menu_interfaces(rows: &[InterfaceRow]) -> Vec<&InterfaceRow> {
     list
 }
 
-pub fn format_rate(bytes_per_sec: f64) -> String {
-    const UNITS: [&str; 4] = ["B/s", "KB/s", "MB/s", "GB/s"];
-    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
-        return "0 B/s".to_string();
+const BYTE_RATE_UNITS: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+const BIT_RATE_UNITS: [&str; 5] = ["bps", "Kbps", "Mbps", "Gbps", "Tbps"];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScaledDisplay<'a> {
+    /// The numeric value after display rounding, in `unit`.
+    value: f64,
+    unit_index: usize,
+    unit: &'a str,
+}
+
+/// Pick the display unit and numeric value using the same rounding/promotion
+/// rules as the text formatter. Rounding across a unit boundary promotes to the
+/// next unit (for example 1023.99 KB/s becomes 1.0 MB/s).
+fn scaled_display<'a>(value: f64, base: f64, units: &'a [&'a str]) -> Option<ScaledDisplay<'a>> {
+    if !value.is_finite() || value <= 0.0 || units.is_empty() {
+        return None;
     }
 
-    let mut value = bytes_per_sec;
-    let mut unit = 0usize;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
+    let mut value = value;
+    let mut index = 0usize;
+    while value >= base && index + 1 < units.len() {
+        value /= base;
+        index += 1;
     }
 
-    if unit == 0 {
+    if index == 0 {
         let rounded = value.round();
-        if rounded < 1024.0 {
-            return format!("{rounded:.0} B/s");
+        if rounded < base {
+            return Some(ScaledDisplay {
+                value: rounded,
+                unit_index: 0,
+                unit: units[0],
+            });
         }
-        value = rounded / 1024.0;
-        unit = 1;
+        value = rounded / base;
+        index = 1;
     }
 
     let mut tenths = (value * 10.0).round() / 10.0;
-    if tenths >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
+    if tenths >= base && index + 1 < units.len() {
+        value /= base;
+        index += 1;
         tenths = (value * 10.0).round() / 10.0;
     }
 
     if tenths < 100.0 {
-        return format!("{tenths:.1} {}", UNITS[unit]);
+        return Some(ScaledDisplay {
+            value: tenths,
+            unit_index: index,
+            unit: units[index],
+        });
     }
 
     let rounded = value.round();
-    if rounded >= 1024.0 && unit + 1 < UNITS.len() {
-        format!("{:.1} {}", rounded / 1024.0, UNITS[unit + 1])
+    if rounded >= base && index + 1 < units.len() {
+        Some(ScaledDisplay {
+            value: rounded / base,
+            unit_index: index + 1,
+            unit: units[index + 1],
+        })
     } else {
-        format!("{rounded:.0} {}", UNITS[unit])
+        Some(ScaledDisplay {
+            value: rounded,
+            unit_index: index,
+            unit: units[index],
+        })
     }
+}
+
+/// Scale `value` by `base` and format with one decimal below 100, then as a
+/// rounded integer.
+fn format_scaled(value: f64, base: f64, units: &[&str]) -> String {
+    let Some(display) = scaled_display(value, base, units) else {
+        return format!("0 {}", units.first().copied().unwrap_or(""));
+    };
+    if display.unit_index == 0 || display.value >= 100.0 {
+        format!("{:.0} {}", display.value, display.unit)
+    } else {
+        format!("{:.1} {}", display.value, display.unit)
+    }
+}
+
+/// Format a byte rate. Byte units use binary prefixes (1024); bit units use
+/// decimal prefixes (1000), matching how network link rates are normally shown.
+pub fn format_rate(bytes_per_sec: f64, unit: RateUnit) -> String {
+    match unit {
+        RateUnit::BytesPerSecond => format_scaled(bytes_per_sec, 1024.0, &BYTE_RATE_UNITS),
+        RateUnit::BitsPerSecond => format_scaled(bytes_per_sec * 8.0, 1000.0, &BIT_RATE_UNITS),
+    }
+}
+
+/// Largest Y-axis value rounded up to one significant digit. For example:
+/// 5.8 → 6, 58 → 60, 585 → 600. Single-digit odd maxima are raised to the next
+/// even integer so that the midpoint label is also an integer.
+fn nice_axis_max(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0.0;
+    }
+    let value = value.max(1.0);
+    let exponent = value.log10().floor() as i32;
+    let scale = 10f64.powi(exponent);
+    let mut leading = (value / scale).floor();
+    if value - leading * scale > scale * 1e-9 {
+        leading += 1.0;
+    }
+    let mut max = if leading >= 10.0 {
+        scale * 10.0
+    } else {
+        leading * scale
+    };
+    if max < 10.0 && (max.round() as i64) % 2 == 1 {
+        max += 1.0;
+    }
+    max
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateAxis {
+    pub top: String,
+    pub middle: String,
+}
+
+/// Numeric-only Y-axis labels for the 60-second chart, in the same display unit
+/// as `format_rate(peak, unit)`. The unit itself is shown by the peak caption.
+pub fn rate_axis(peak_bytes_per_sec: f64, unit: RateUnit) -> RateAxis {
+    let display = match unit {
+        RateUnit::BytesPerSecond => scaled_display(peak_bytes_per_sec, 1024.0, &BYTE_RATE_UNITS),
+        RateUnit::BitsPerSecond => {
+            scaled_display(peak_bytes_per_sec * 8.0, 1000.0, &BIT_RATE_UNITS)
+        }
+    };
+    let Some(display) = display else {
+        return RateAxis {
+            top: "0".to_string(),
+            middle: "0".to_string(),
+        };
+    };
+    let max = nice_axis_max(display.value);
+    RateAxis {
+        top: format!("{max:.0}"),
+        middle: format!("{:.0}", max / 2.0),
+    }
+}
+
+/// Format a traffic volume (today's totals) using binary byte units.
+pub fn format_bytes(bytes: u64) -> String {
+    format_scaled(bytes as f64, 1024.0, &["B", "KB", "MB", "GB", "TB"])
 }
 
 fn format_guid(guid: &windows_sys::core::GUID) -> String {
@@ -338,18 +453,99 @@ mod tests {
 
     #[test]
     fn formats_zero_and_unit_boundaries() {
-        assert_eq!(format_rate(0.0), "0 B/s");
-        assert_eq!(format_rate(-1.0), "0 B/s");
-        assert_eq!(format_rate(f64::NAN), "0 B/s");
-        assert_eq!(format_rate(1.0), "1 B/s");
-        assert_eq!(format_rate(1023.0), "1023 B/s");
-        assert_eq!(format_rate(1023.6), "1.0 KB/s");
-        assert_eq!(format_rate(1024.0), "1.0 KB/s");
-        assert_eq!(format_rate(100.0 * 1024.0), "100 KB/s");
-        assert_eq!(format_rate(1024.0 * 1024.0), "1.0 MB/s");
-        assert_eq!(format_rate(1024.0 * 1024.0 * 1024.0), "1.0 GB/s");
-        assert_eq!(format_rate(1023.99 * 1024.0), "1.0 MB/s");
-        assert_eq!(format_rate(1500.5 * 1024.0 * 1024.0), "1.5 GB/s");
+        let bytes = RateUnit::BytesPerSecond;
+        assert_eq!(format_rate(0.0, bytes), "0 B/s");
+        assert_eq!(format_rate(-1.0, bytes), "0 B/s");
+        assert_eq!(format_rate(f64::NAN, bytes), "0 B/s");
+        assert_eq!(format_rate(1.0, bytes), "1 B/s");
+        assert_eq!(format_rate(1023.0, bytes), "1023 B/s");
+        assert_eq!(format_rate(1023.6, bytes), "1.0 KB/s");
+        assert_eq!(format_rate(1024.0, bytes), "1.0 KB/s");
+        assert_eq!(format_rate(100.0 * 1024.0, bytes), "100 KB/s");
+        assert_eq!(format_rate(1024.0 * 1024.0, bytes), "1.0 MB/s");
+        assert_eq!(format_rate(1024.0 * 1024.0 * 1024.0, bytes), "1.0 GB/s");
+        assert_eq!(format_rate(1023.99 * 1024.0, bytes), "1.0 MB/s");
+        assert_eq!(format_rate(1500.5 * 1024.0 * 1024.0, bytes), "1.5 GB/s");
+    }
+
+    #[test]
+    fn formats_bits_with_decimal_prefixes_and_traffic_volumes_with_binary_prefixes() {
+        let bits = RateUnit::BitsPerSecond;
+        assert_eq!(format_rate(0.0, bits), "0 bps");
+        assert_eq!(format_rate(124.0, bits), "992 bps");
+        assert_eq!(format_rate(125.0, bits), "1.0 Kbps");
+        assert_eq!(format_rate(125_000.0, bits), "1.0 Mbps");
+        assert_eq!(format_rate(125_000_000.0, bits), "1.0 Gbps");
+        assert_eq!(format_rate(124_995.0, bits), "1.0 Mbps");
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1500 * 1024 * 1024), "1.5 GB");
+    }
+
+    #[test]
+    fn axis_max_rounds_up_to_one_significant_digit_with_integer_midpoints() {
+        assert_eq!(nice_axis_max(5.8), 6.0);
+        assert_eq!(nice_axis_max(58.0), 60.0);
+        assert_eq!(nice_axis_max(585.0), 600.0);
+        assert_eq!(nice_axis_max(60.0), 60.0);
+        assert_eq!(nice_axis_max(30.0), 30.0);
+        assert_eq!(nice_axis_max(9.2), 10.0);
+        // 6.1 would round up to 7, whose midpoint 3.5 would be a decimal.
+        // Bump single-digit odd maxima to the next even number instead.
+        assert_eq!(nice_axis_max(6.1), 8.0);
+        assert_eq!(nice_axis_max(7.0), 8.0);
+        assert_eq!(nice_axis_max(0.0), 0.0);
+    }
+
+    #[test]
+    fn axis_labels_are_unitless_numbers_in_the_peak_display_unit() {
+        let mib = 1024.0 * 1024.0;
+        let five_point_eight = rate_axis(5.8 * mib, RateUnit::BytesPerSecond);
+        assert_eq!(
+            (
+                five_point_eight.top.as_str(),
+                five_point_eight.middle.as_str()
+            ),
+            ("6", "3")
+        );
+        assert_eq!(format_rate(5.8 * mib, RateUnit::BytesPerSecond), "5.8 MB/s");
+
+        let fifty_eight = rate_axis(58.0 * mib, RateUnit::BytesPerSecond);
+        assert_eq!(
+            (fifty_eight.top.as_str(), fifty_eight.middle.as_str()),
+            ("60", "30")
+        );
+        let five_eighty_five = rate_axis(585.0 * mib, RateUnit::BytesPerSecond);
+        assert_eq!(
+            (
+                five_eighty_five.top.as_str(),
+                five_eighty_five.middle.as_str()
+            ),
+            ("600", "300")
+        );
+
+        let bits_58mbps = rate_axis(58_000_000.0 / 8.0, RateUnit::BitsPerSecond);
+        assert_eq!(
+            (bits_58mbps.top.as_str(), bits_58mbps.middle.as_str()),
+            ("60", "30")
+        );
+
+        // 1023.99 KB/s is displayed as 1.0 MB/s by the text formatter; the
+        // axis must use the same promoted unit and stay decimal-free.
+        let promoted_peak = 1023.99 * 1024.0;
+        assert_eq!(
+            format_rate(promoted_peak, RateUnit::BytesPerSecond),
+            "1.0 MB/s"
+        );
+        let promoted_axis = rate_axis(promoted_peak, RateUnit::BytesPerSecond);
+        assert_eq!(
+            (promoted_axis.top.as_str(), promoted_axis.middle.as_str()),
+            ("2", "1")
+        );
+
+        let zero = rate_axis(0.0, RateUnit::BytesPerSecond);
+        assert_eq!((zero.top.as_str(), zero.middle.as_str()), ("0", "0"));
     }
 
     #[test]
@@ -366,6 +562,10 @@ mod tests {
         let third = calc.update(&rows, &InterfaceSelection::Auto, Duration::from_secs(5));
         assert_eq!(third.rates.down, 2000.0);
         assert_eq!(third.rates.up, 4000.0);
+        assert_eq!(third.down_bytes, 2000);
+        assert_eq!(third.up_bytes, 4000);
+        assert_eq!(second.down_bytes, 0);
+        assert_eq!(second.up_bytes, 0);
     }
 
     #[test]
@@ -390,6 +590,8 @@ mod tests {
         assert_eq!(result.auto_interface_count, 2);
         assert_eq!(result.rates.down, 2048.0);
         assert_eq!(result.rates.up, 40.0);
+        assert_eq!(result.down_bytes, 2048);
+        assert_eq!(result.up_bytes, 40);
     }
 
     #[test]
@@ -406,6 +608,7 @@ mod tests {
             Duration::from_secs(2),
         );
         assert_eq!(reset.rates, Rates::default());
+        assert_eq!((reset.down_bytes, reset.up_bytes), (0, 0));
         assert!(reset.manual_interface_found);
         let next = calc.update(
             &[row("a", true, true, 1034, 1044)],
@@ -430,6 +633,7 @@ mod tests {
             Duration::from_secs(60),
         );
         assert_eq!(after_sleep.rates, Rates::default());
+        assert_eq!((after_sleep.down_bytes, after_sleep.up_bytes), (0, 0));
         let normal = calc.update(
             &[row("a", true, true, 101_024, 100_024)],
             &InterfaceSelection::Auto,
@@ -437,6 +641,7 @@ mod tests {
         );
         assert_eq!(normal.rates.down, 1024.0);
         assert_eq!(normal.rates.up, 1024.0);
+        assert_eq!((normal.down_bytes, normal.up_bytes), (1024, 1024));
     }
 
     #[test]
