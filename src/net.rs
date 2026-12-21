@@ -325,10 +325,30 @@ fn nice_axis_max(value: f64) -> f64 {
     max
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RateAxis {
     pub top: String,
     pub middle: String,
+    /// The rounded-up upper bound in the display unit shown by the peak caption.
+    pub max: f64,
+    /// Bytes per second represented by one numeric unit on this axis.
+    pub bytes_per_second_per_unit: f64,
+}
+
+impl RateAxis {
+    /// Fraction of the rounded Y-axis range occupied by `bytes_per_sec`.
+    /// Plot data must use this mapping, not `value / peak`, because the top
+    /// tick is deliberately larger than the peak (e.g. peak 580 → top 600).
+    pub fn fraction(&self, bytes_per_sec: f64) -> f64 {
+        if !bytes_per_sec.is_finite()
+            || bytes_per_sec <= 0.0
+            || self.max <= 0.0
+            || self.bytes_per_second_per_unit <= 0.0
+        {
+            return 0.0;
+        }
+        ((bytes_per_sec / self.bytes_per_second_per_unit) / self.max).clamp(0.0, 1.0)
+    }
 }
 
 /// Numeric-only Y-axis labels for the 60-second chart, in the same display unit
@@ -344,12 +364,20 @@ pub fn rate_axis(peak_bytes_per_sec: f64, unit: RateUnit) -> RateAxis {
         return RateAxis {
             top: "0".to_string(),
             middle: "0".to_string(),
+            max: 0.0,
+            bytes_per_second_per_unit: 1.0,
         };
     };
     let max = nice_axis_max(display.value);
+    let bytes_per_second_per_unit = match unit {
+        RateUnit::BytesPerSecond => 1024f64.powi(display.unit_index as i32),
+        RateUnit::BitsPerSecond => 1000f64.powi(display.unit_index as i32) / 8.0,
+    };
     RateAxis {
         top: format!("{max:.0}"),
         middle: format!("{:.0}", max / 2.0),
+        max,
+        bytes_per_second_per_unit,
     }
 }
 
@@ -546,6 +574,28 @@ mod tests {
 
         let zero = rate_axis(0.0, RateUnit::BytesPerSecond);
         assert_eq!((zero.top.as_str(), zero.middle.as_str()), ("0", "0"));
+    }
+
+    #[test]
+    fn chart_values_map_against_the_rounded_axis_maximum_not_the_raw_peak() {
+        let mib = 1024.0 * 1024.0;
+        let axis = rate_axis(580.0 * mib, RateUnit::BytesPerSecond);
+        assert_eq!(axis.top, "600");
+        assert_eq!(axis.middle, "300");
+        assert!((axis.fraction(580.0 * mib) - 580.0 / 600.0).abs() < 1e-12);
+        assert!((axis.fraction(300.0 * mib) - 0.5).abs() < 1e-12);
+        assert!((axis.fraction(600.0 * mib) - 1.0).abs() < 1e-12);
+        assert_eq!(axis.fraction(0.0), 0.0);
+        assert_eq!(axis.fraction(700.0 * mib), 1.0);
+
+        let bits = rate_axis(580_000_000.0 / 8.0, RateUnit::BitsPerSecond);
+        assert_eq!((bits.top.as_str(), bits.middle.as_str()), ("600", "300"));
+        assert!((bits.fraction(580_000_000.0 / 8.0) - 580.0 / 600.0).abs() < 1e-12);
+        assert!((bits.fraction(300_000_000.0 / 8.0) - 0.5).abs() < 1e-12);
+
+        let small = rate_axis(5.8 * mib, RateUnit::BytesPerSecond);
+        assert_eq!(small.top, "6");
+        assert!((small.fraction(5.8 * mib) - 5.8 / 6.0).abs() < 1e-12);
     }
 
     #[test]

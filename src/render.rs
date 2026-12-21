@@ -584,8 +584,8 @@ fn draw_chart(
         );
     }
 
-    // Y axis: two equal parts; top is the window peak, lower grid line is half
-    // of that peak, and the baseline is zero. Labels follow the current peak.
+    // Y axis: two equal parts; the top is the rounded-up range limit, the
+    // lower grid line is half of that limit, and the baseline is zero.
     let peak = chart_peak(model);
     let axis = rate_axis(peak, model.unit);
     let label_left = rect.left + px(2, dpi);
@@ -627,7 +627,7 @@ fn draw_chart(
         );
         return;
     }
-    if peak <= 0.0 {
+    if peak <= 0.0 || axis.max <= 0.0 {
         draw_text(
             hdc,
             "近 60 秒暂无流量",
@@ -656,7 +656,9 @@ fn draw_chart(
             } else {
                 point.rates.down
             };
-            let fraction_y = (value / peak).clamp(0.0, 1.0);
+            // Plot against the rounded axis maximum, not the raw peak: a
+            // 580 MB/s peak with a 600 MB/s top tick belongs at 580/600.
+            let fraction_y = axis.fraction(value);
             let x = plot.left + (fraction_x * width).round() as i32;
             let y = plot.bottom - 1 - (fraction_y * height).round() as i32;
             screen_points.push(POINT { x, y });
